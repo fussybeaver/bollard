@@ -1154,17 +1154,9 @@ fn normalize_follow_target(parent: &Path, link: &Path) -> Option<PathBuf> {
 }
 
 fn is_followpath_not_found(error: &std::io::Error) -> bool {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        return error.raw_os_error() == Some(123);
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    // 123 is ERROR_INVALID_NAME on Windows.
+    error.kind() == std::io::ErrorKind::NotFound
+        || (cfg!(windows) && error.raw_os_error() == Some(123))
 }
 
 fn contains_wildcard(value: &str) -> bool {

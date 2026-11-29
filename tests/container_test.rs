@@ -806,16 +806,11 @@ async fn archive_container_test(docker: Docker, streaming_upload: bool) -> Resul
         .filter(|file| {
             let path = file.header().path().unwrap();
             println!("{path:?}");
-            if path
-                == std::path::Path::new(if cfg!(windows) {
-                    "Logs/readme.txt"
-                } else {
-                    "tmp/readme.txt"
-                })
-            {
-                return true;
-            }
-            false
+            path == std::path::Path::new(if cfg!(windows) {
+                "Logs/readme.txt"
+            } else {
+                "tmp/readme.txt"
+            })
         })
         .map(|mut r| {
             let mut s = String::new();
