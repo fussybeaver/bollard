@@ -12,9 +12,9 @@ image = "moby/buildkit:v0.35.0"
 
 [generation]
 contract = 1
-protoc = "31.1"
-tonic_prost_build = "0.14.6"
-prost_build = "0.14.4"
+protoc = "36.2"
+tonic_prost_build = "0.14.9"
+prost_build = "0.14.6"
 include_root = "resources"
 compile_well_known_types = true
 btree_map = ".pb"

@@ -2,6 +2,15 @@
 
 This document outlines the steps for releasing a new version of Bollard. Follow these instructions carefully to ensure a smooth release process.
 
+## 0. Before You Start
+
+Merge any pending generator dependency PRs (`prost-build`, `tonic-prost-build`,
+`protoc-bin-vendored`, swagger-codegen) first, because they change the
+generated code. A protobuf generator PR fails `cargo xtask buildkit check`
+until the `[generation]` pins in `codegen/proto/provenance.lock.toml` and
+`codegen/proto/xtask/src/provenance.rs` are updated (`protoc` is the version
+bundled by `protoc-bin-vendored`) and `cargo xtask buildkit update` is rerun.
+
 ## 1. Update the Moby Compatibility Input
 
 1. Identify the Moby API release to support and update the `inputSpec` URL in

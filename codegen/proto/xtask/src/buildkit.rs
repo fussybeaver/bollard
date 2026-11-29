@@ -1060,7 +1060,7 @@ mod tests {
         let manifest = directory.path().join("Cargo.toml");
         fs::write(
             &manifest,
-            "[dependencies]\nprotoc-bin-vendored = \"3.2\"\ntonic-prost-build = \"=0.14.6\"\nprost-build = \"=0.14.4\"\n",
+            "[dependencies]\nprotoc-bin-vendored = \"3.3\"\ntonic-prost-build = \"=0.14.9\"\nprost-build = \"=0.14.6\"\n",
         )
         .unwrap();
 

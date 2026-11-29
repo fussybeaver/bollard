@@ -16,10 +16,10 @@ use crate::transform;
 // change. The generation contract changes when the generation recipe changes.
 const SCHEMA_VERSION: u32 = 2;
 pub const GENERATION_CONTRACT: u32 = 1;
-pub const PROTOC_VERSION: &str = "31.1";
-pub const PROTOC_BIN_VENDORED_VERSION: &str = "3.2.0";
-pub const TONIC_PROST_BUILD_VERSION: &str = "0.14.6";
-pub const PROST_BUILD_VERSION: &str = "0.14.4";
+pub const PROTOC_VERSION: &str = "36.2";
+pub const PROTOC_BIN_VENDORED_VERSION: &str = "3.3.0";
+pub const TONIC_PROST_BUILD_VERSION: &str = "0.14.9";
+pub const PROST_BUILD_VERSION: &str = "0.14.6";
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -357,9 +357,9 @@ image = "moby/buildkit:v0.29.0"
 
 [generation]
 contract = 1
-protoc = "31.1"
-tonic_prost_build = "0.14.6"
-prost_build = "0.14.4"
+protoc = "36.2"
+tonic_prost_build = "0.14.9"
+prost_build = "0.14.6"
 include_root = "resources"
 compile_well_known_types = true
 btree_map = ".pb"
@@ -400,7 +400,7 @@ transform = "none"
             "{}\n{resources}",
             VALID_LOCK
                 .replacen("schema = 2", "schema = 99", 1)
-                .replacen("protoc = \"31.1\"", "protoc = \"future\"", 1)
+                .replacen("protoc = \"36.2\"", "protoc = \"future\"", 1)
         )
     }
 
@@ -499,7 +499,7 @@ transform = "none"
     #[test]
     fn rejects_generation_toolchain_drift() {
         let error =
-            load_contents(&VALID_LOCK.replacen("protoc = \"31.1\"", "protoc = \"31.0\"", 1))
+            load_contents(&VALID_LOCK.replacen("protoc = \"36.2\"", "protoc = \"36.1\"", 1))
                 .unwrap_err();
         assert!(error.contains("generation inputs differ"));
     }
