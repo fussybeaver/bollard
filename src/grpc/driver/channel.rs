@@ -18,7 +18,7 @@ use crate::grpc::{
 
 use crate::grpc::error::GrpcError;
 
-use super::DriverInterceptor;
+use super::{DriverInterceptor, SessionBridge, SessionMode};
 
 const DUPLEX_BUF_SIZE: usize = 8 * 1024;
 
@@ -34,13 +34,12 @@ impl BuildkitChannel {
     pub fn new(channel: Channel) -> Self {
         Self { channel }
     }
-}
 
-impl super::Driver for BuildkitChannel {
-    async fn grpc_handle(
+    pub(super) async fn open_session(
         &self,
         session_id: &str,
         services: Vec<crate::grpc::GrpcServer>,
+        mode: SessionMode,
     ) -> Result<super::GrpcHandle, crate::grpc::error::GrpcError> {
         let metadata_grpc_method: Vec<String> = services.iter().flat_map(|s| s.names()).collect();
 
@@ -66,6 +65,23 @@ impl super::Driver for BuildkitChannel {
             write: Box::pin(asyncwriter),
         };
 
+        let (transport, bridge) = match mode {
+            SessionMode::Direct => (transport, None),
+            SessionMode::Cancellable => {
+                let (provider_io, mut bridge_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
+                let (provider_read, provider_write) = tokio::io::split(provider_io);
+                let mut transport = transport;
+                let bridge = SessionBridge(tokio::spawn(async move {
+                    tokio::io::copy_bidirectional(&mut bridge_io, &mut transport).await
+                }));
+                let provider_transport = GrpcTransport {
+                    read: Box::pin(provider_read),
+                    write: Box::pin(provider_write),
+                };
+                (provider_transport, Some(bridge))
+            }
+        };
+
         tokio::spawn(async {
             let health = HealthServer::new(HealthServerImpl::new());
             let mut builder = tonic::transport::Server::builder();
@@ -87,7 +103,20 @@ impl super::Driver for BuildkitChannel {
             }
         });
 
-        Ok(super::GrpcHandle::new(self.channel.clone(), interceptor))
+        let mut handle = super::GrpcHandle::new(self.channel.clone(), interceptor);
+        handle.session_bridge = bridge;
+        Ok(handle)
+    }
+}
+
+impl super::Driver for BuildkitChannel {
+    async fn grpc_handle(
+        &self,
+        session_id: &str,
+        services: Vec<crate::grpc::GrpcServer>,
+    ) -> Result<super::GrpcHandle, GrpcError> {
+        self.open_session(session_id, services, SessionMode::Direct)
+            .await
     }
 
     fn begin_solve(&self) -> Result<Box<dyn super::DriverTearDownHandler>, GrpcError> {

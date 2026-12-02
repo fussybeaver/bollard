@@ -10,7 +10,10 @@ use std::{
 use bollard_buildkit_proto::moby::{
     buildkit::{
         secrets::v1::secrets_server::SecretsServer,
-        v1::{control_client::ControlClient, CacheOptions, Exporter, SolveRequest, SolveResponse},
+        v1::{
+            control_client::ControlClient, CacheOptions, Exporter, SolveRequest, SolveResponse,
+            StatusRequest, StatusResponse,
+        },
     },
     filesync::{
         packet::file_send_server::FileSendServer as FileSendPacketServer,
@@ -22,9 +25,10 @@ use bollard_buildkit_proto::moby::{
     sshforward::v1::ssh_server::SshServer,
     upload::v1::upload_server::UploadServer,
 };
-use futures_util::TryFutureExt;
+use futures_util::{future::FusedFuture, FutureExt, StreamExt, TryFutureExt};
 use log::{debug, warn};
 use prost::Message;
+use tokio::sync::oneshot;
 // use tonic::service::Interceptor;
 use tonic::{
     codegen::InterceptedService, metadata::MetadataValue, service::Interceptor, transport::Channel,
@@ -71,6 +75,12 @@ mod gateway;
 /// endpoints over the traditional docker socket.
 pub mod moby;
 
+#[derive(Clone, Copy)]
+pub(crate) enum SessionMode {
+    Direct,
+    Cancellable,
+}
+
 pub(crate) trait Driver {
     async fn grpc_handle(
         &self,
@@ -82,6 +92,7 @@ pub(crate) trait Driver {
 
 pub(crate) struct GrpcHandle {
     pub(crate) control_client: ControlClient<InterceptedService<Channel, DriverInterceptor>>,
+    session_bridge: Option<SessionBridge>,
     channel: Channel,
     interceptor: DriverInterceptor,
 }
@@ -90,6 +101,7 @@ impl GrpcHandle {
     pub(crate) fn new(channel: Channel, interceptor: DriverInterceptor) -> Self {
         Self {
             control_client: ControlClient::with_interceptor(channel.clone(), interceptor.clone()),
+            session_bridge: None,
             channel,
             interceptor,
         }
@@ -783,6 +795,39 @@ pub(crate) async fn solve(
     credentials: Option<HashMap<&str, DockerCredentials>>,
     build_ref: Option<super::BuildRef>,
 ) -> Result<(), GrpcError> {
+    let (request, services) = prepare_frontend_solve(
+        exporter,
+        exporter_attrs,
+        path,
+        frontend_opts,
+        load_input,
+        credentials,
+        build_ref,
+    );
+    let tear_down_handler = driver.begin_solve()?;
+    let session_id = request.session.clone();
+    execute_solve(
+        driver,
+        &session_id,
+        request,
+        services,
+        tear_down_handler,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_frontend_solve(
+    exporter: &str,
+    exporter_attrs: HashMap<String, String>,
+    path: Option<PathBuf>,
+    frontend_opts: ImageBuildFrontendOptions,
+    load_input: ImageBuildLoadInput,
+    credentials: Option<HashMap<&str, DockerCredentials>>,
+    build_ref: Option<BuildRef>,
+) -> (SolveRequest, Vec<GrpcServer>) {
     let session_id = crate::grpc::new_id();
 
     let ImageBuildLoadInput::Upload(payload) = load_input;
@@ -848,8 +893,6 @@ pub(crate) async fn solve(
         services.push(GrpcServer::FileSend(filesend));
     }
 
-    let tear_down_handler = driver.begin_solve()?;
-
     let id = build_ref.unwrap_or_default();
 
     let solve_request = SolveRequest {
@@ -868,7 +911,7 @@ pub(crate) async fn solve(
         frontend: String::from("dockerfile.v0"),
         frontend_attrs,
         frontend_inputs: HashMap::new(),
-        session: session_id.clone(),
+        session: session_id,
         exporters: vec![],
         internal: false,
         source_policy: None,
@@ -878,16 +921,259 @@ pub(crate) async fn solve(
         proxy_network: false,
     };
 
-    execute_solve(
-        driver,
-        &session_id,
-        solve_request,
-        services,
-        tear_down_handler,
-        None,
-    )
-    .await
-    .map(|_| ())
+    (solve_request, services)
+}
+
+const STATUS_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct SessionBridge(tokio::task::JoinHandle<std::io::Result<(u64, u64)>>);
+
+impl Drop for SessionBridge {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct ProgressCleanup {
+    bridge: Option<SessionBridge>,
+    handler: Arc<dyn DriverTearDownHandler>,
+}
+
+impl ProgressCleanup {
+    async fn run(&mut self) -> Result<(), GrpcError> {
+        let session_result = Self::close_session(&mut self.bridge).await;
+        let teardown_result = run_tear_down(Arc::clone(&self.handler), TEAR_DOWN_TIMEOUT).await;
+        session_result.and(teardown_result)
+    }
+
+    async fn close_session(bridge: &mut Option<SessionBridge>) -> Result<(), GrpcError> {
+        let result = match bridge {
+            Some(bridge) => {
+                bridge.0.abort();
+                match tokio::time::timeout(SESSION_CLOSE_TIMEOUT, &mut bridge.0).await {
+                    Ok(Ok(result)) => result.map(|_| ()).map_err(|error| {
+                        tonic::Status::unavailable(format!("BuildKit session transport: {error}"))
+                    }),
+                    Ok(Err(error)) if error.is_cancelled() => Ok(()),
+                    Ok(Err(error)) => Err(tonic::Status::internal(format!(
+                        "BuildKit session bridge failed: {error}"
+                    ))),
+                    Err(_) => Err(tonic::Status::deadline_exceeded(
+                        "BuildKit session bridge did not close",
+                    )),
+                }
+            }
+            None => Ok(()),
+        };
+        *bridge = None;
+        result.map_err(GrpcError::from)
+    }
+}
+
+#[derive(Default)]
+struct ProgressCleanupGuard(Option<ProgressCleanup>);
+
+impl ProgressCleanupGuard {
+    fn start_worker(
+        fallback: Arc<std::sync::Mutex<Option<ProgressCleanup>>>,
+    ) -> (
+        oneshot::Receiver<oneshot::Sender<ProgressCleanup>>,
+        oneshot::Receiver<Result<(), GrpcError>>,
+    ) {
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let worker_fallback = Arc::clone(&fallback);
+        let spawn = std::thread::Builder::new()
+            .name(String::from("bollard-buildkit-progress-cleanup"))
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match runtime {
+                    Ok(runtime) => runtime.block_on(async move {
+                        let initial = worker_fallback.lock().unwrap().take();
+                        let payload = match initial {
+                            Some(payload) => Some(payload),
+                            None => {
+                                let (send, receive) = oneshot::channel();
+                                if ready_tx.send(send).is_err() {
+                                    return;
+                                }
+                                receive.await.ok()
+                            }
+                        };
+                        if let Some(mut cleanup) = payload {
+                            let result = cleanup.run().await;
+                            if let Err(Err(error)) = result_tx.send(result) {
+                                warn!("failed to clean up cancelled BuildKit progress: {error}");
+                            }
+                        }
+                    }),
+                    Err(error) => {
+                        warn!("failed to create BuildKit cleanup runtime: {error}");
+                        Self::fallback(&worker_fallback);
+                    }
+                }
+            });
+        if let Err(error) = spawn {
+            warn!("failed to start BuildKit cleanup worker: {error}");
+            Self::fallback(&fallback);
+        }
+        (ready_rx, result_rx)
+    }
+
+    fn fallback(payload: &std::sync::Mutex<Option<ProgressCleanup>>) {
+        if let Some(ProgressCleanup {
+            mut bridge,
+            handler,
+        }) = payload.lock().unwrap().take()
+        {
+            // Arm the retry before spawning, since shutdown can drop the task unpolled.
+            let mut teardown = TearDownGuard {
+                handler,
+                timeout: TEAR_DOWN_TIMEOUT,
+                armed: true,
+                completed: false,
+            };
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let session_result = ProgressCleanup::close_session(&mut bridge).await;
+                    let teardown_result = teardown.tear_down().await;
+                    if let Err(error) = session_result.and(teardown_result) {
+                        warn!("failed to clean up cancelled BuildKit progress: {error}");
+                    }
+                });
+            } else {
+                drop(bridge);
+                drop(teardown);
+            }
+        }
+    }
+
+    async fn finish(&mut self) -> Result<(), GrpcError> {
+        let (ready, result) = Self::start_worker(Arc::default());
+        self.finish_with_worker(ready, result).await
+    }
+
+    async fn finish_with_worker(
+        &mut self,
+        ready: oneshot::Receiver<oneshot::Sender<ProgressCleanup>>,
+        result: oneshot::Receiver<Result<(), GrpcError>>,
+    ) -> Result<(), GrpcError> {
+        if let Ok(send) = ready.await {
+            match send.send(self.0.take().expect("cleanup is armed")) {
+                Ok(()) => {
+                    return result
+                        .await
+                        .unwrap_or(Err(GrpcError::TearDownTaskUnavailable))
+                }
+                Err(cleanup) => self.0 = Some(cleanup),
+            }
+        }
+        let result = self.0.as_mut().expect("cleanup is armed").run().await;
+        self.0 = None;
+        result
+    }
+}
+
+impl Drop for ProgressCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            Self::start_worker(Arc::new(std::sync::Mutex::new(Some(cleanup))));
+        }
+    }
+}
+
+fn registry_with_progress<'a, F>(
+    driver: &'a (impl Driver + Sync),
+    open_session: impl FnOnce(String, Vec<GrpcServer>) -> F + Send + 'a,
+    output: ImageRegistryOutput,
+    frontend_opts: ImageBuildFrontendOptions,
+    load_input: ImageBuildLoadInput,
+    credentials: Option<HashMap<&'a str, DockerCredentials>>,
+    build_ref: Option<BuildRef>,
+) -> impl futures_core::Stream<Item = Result<StatusResponse, GrpcError>> + Send + 'a
+where
+    F: std::future::Future<Output = Result<GrpcHandle, GrpcError>> + Send + 'a,
+{
+    async_stream::try_stream! {
+        let (request, services) = prepare_frontend_solve(
+            "image", output.into_map(), None, frontend_opts, load_input, credentials, build_ref,
+        );
+        let handler = Arc::from(driver.begin_solve()?);
+        let mut cleanup = ProgressCleanupGuard(Some(ProgressCleanup { bridge: None, handler }));
+        let operation_result = match open_session(request.session.clone(), services).await {
+            Ok(handle) => {
+                cleanup.0.as_mut().expect("cleanup is armed").bridge = handle.session_bridge;
+                let batches = solve_progress(handle.control_client, request);
+                tokio::pin!(batches);
+                loop {
+                    match batches.next().await {
+                        Some(Ok(batch)) => yield batch,
+                        Some(Err(error)) => break Err(error),
+                        None => break Ok(()),
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let cleanup_result = cleanup.finish().await;
+        if let (Err(_), Err(error)) = (&operation_result, &cleanup_result) {
+            warn!("failed to clean up BuildKit progress after operation failure: {error}");
+        }
+        operation_result.and(cleanup_result)?;
+    }
+}
+
+fn solve_progress(
+    mut client: ControlClient<InterceptedService<Channel, DriverInterceptor>>,
+    request: SolveRequest,
+) -> impl futures_core::Stream<Item = Result<StatusResponse, GrpcError>> + Send {
+    async_stream::try_stream! {
+        client = client
+            .max_decoding_message_size(DEFAULT_MAX_RECV_MSG_SIZE)
+            .max_encoding_message_size(DEFAULT_MAX_SEND_MSG_SIZE);
+        let mut status_client = client.clone();
+        let status_request = StatusRequest { r#ref: request.r#ref.clone() };
+        debug!("sending solve request: {:?}", SolveRequestSummary::from(&request));
+        let solve = client.solve(request).fuse();
+        tokio::pin!(solve);
+        let mut status = read_progress(solve.as_mut(), status_client.status(status_request))
+            .await?
+            .into_inner();
+        while let Some(batch) = read_progress(solve.as_mut(), status.message()).await? {
+            yield batch;
+        }
+        if !solve.is_terminated() {
+            solve.await?;
+        }
+    }
+}
+
+async fn read_progress<T>(
+    mut solve: std::pin::Pin<
+        &mut impl FusedFuture<Output = Result<tonic::Response<SolveResponse>, tonic::Status>>,
+    >,
+    read: impl std::future::Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, GrpcError> {
+    tokio::pin!(read);
+    if !solve.is_terminated() {
+        tokio::select! {
+            biased;
+            result = solve.as_mut() => {
+                result?;
+                #[cfg(test)]
+                let _ = tests::POST_SOLVE_DRAIN.try_with(|drain| drain.notify_one());
+            }
+            result = &mut read => return Ok(result?),
+        }
+    }
+    Ok(tokio::time::timeout(STATUS_DRAIN_TIMEOUT, read)
+        .await
+        .map_err(|_| {
+            tonic::Status::deadline_exceeded("BuildKit progress status stalled after solve")
+        })??)
 }
 
 pub(crate) async fn solve_definition(
@@ -1424,6 +1710,10 @@ mod tests {
 
     use super::*;
 
+    tokio::task_local! {
+        pub(super) static POST_SOLVE_DRAIN: Arc<Notify>;
+    }
+
     struct TestDriver {
         endpoint: Endpoint,
         setup_error: Option<Status>,
@@ -1431,6 +1721,7 @@ mod tests {
         setup_panic: bool,
         session_ids: Arc<Mutex<Vec<String>>>,
         service_names: Arc<Mutex<Vec<String>>>,
+        teardown: TestTearDown,
     }
 
     impl Driver for TestDriver {
@@ -1469,11 +1760,11 @@ mod tests {
         }
 
         fn begin_solve(&self) -> Result<Box<dyn DriverTearDownHandler>, GrpcError> {
-            Ok(Box::new(TestTearDown::default()))
+            Ok(Box::new(self.teardown.clone()))
         }
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct TestTearDown {
         calls: Arc<AtomicUsize>,
         error: Option<Status>,
@@ -1532,18 +1823,48 @@ mod tests {
     struct TestControl {
         solve_error: Option<Status>,
         solve_pending: bool,
+        progress: Option<Arc<TestProgress>>,
     }
 
     type EmptyUsageRecords = Empty<Result<UsageRecord, Status>>;
-    type EmptyStatusResponses = Empty<Result<StatusResponse, Status>>;
-    type EmptyBytesMessages = Empty<Result<BytesMessage, Status>>;
+    type RpcStream<T> = Pin<Box<dyn futures_core::Stream<Item = Result<T, Status>> + Send>>;
+
+    #[derive(Default)]
+    struct TestProgress {
+        solve_gate: Option<Notify>,
+        hold_headers: bool,
+        tail_gate: Option<Notify>,
+        status_error: Option<Status>,
+        solve_refs: Mutex<Vec<String>>,
+        status_refs: Mutex<Vec<String>>,
+        session_closed: Arc<Notify>,
+        rpc_dropped: Arc<Notify>,
+    }
+
+    struct NotifyOnDrop(Arc<Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    fn progress_batch(name: &str) -> StatusResponse {
+        StatusResponse {
+            vertexes: vec![bollard_buildkit_proto::moby::buildkit::v1::Vertex {
+                name: name.to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
     type EmptyBuildHistoryEvents = Empty<Result<BuildHistoryEvent, Status>>;
 
     #[tonic::async_trait]
     impl Control for TestControl {
         type PruneStream = EmptyUsageRecords;
-        type StatusStream = EmptyStatusResponses;
-        type SessionStream = EmptyBytesMessages;
+        type StatusStream = RpcStream<StatusResponse>;
+        type SessionStream = RpcStream<BytesMessage>;
         type ListenBuildHistoryStream = EmptyBuildHistoryEvents;
 
         async fn disk_usage(
@@ -1562,8 +1883,19 @@ mod tests {
 
         async fn solve(
             &self,
-            _request: Request<SolveRequest>,
+            request: Request<SolveRequest>,
         ) -> Result<Response<SolveResponse>, Status> {
+            if let Some(progress) = &self.progress {
+                progress
+                    .solve_refs
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner().r#ref);
+                if let Some(gate) = &progress.solve_gate {
+                    let _drop = NotifyOnDrop(Arc::clone(&progress.rpc_dropped));
+                    gate.notified().await;
+                }
+            }
             if self.solve_pending {
                 std::future::pending::<()>().await;
             }
@@ -1580,16 +1912,46 @@ mod tests {
 
         async fn status(
             &self,
-            _request: Request<StatusRequest>,
+            request: Request<StatusRequest>,
         ) -> Result<Response<Self::StatusStream>, Status> {
-            Err(Status::unimplemented("test service"))
+            let Some(progress) = self.progress.clone() else {
+                return Err(Status::unimplemented("test service"));
+            };
+            progress
+                .status_refs
+                .lock()
+                .unwrap()
+                .push(request.into_inner().r#ref);
+            if progress.hold_headers {
+                let _drop = NotifyOnDrop(Arc::clone(&progress.rpc_dropped));
+                std::future::pending::<()>().await;
+            }
+            if let Some(error) = &progress.status_error {
+                return Err(error.clone());
+            }
+            Ok(Response::new(Box::pin(async_stream::try_stream! {
+                yield progress_batch("build");
+                if let Some(gate) = &progress.tail_gate {
+                    gate.notified().await;
+                    yield progress_batch("push");
+                }
+            })))
         }
 
         async fn session(
             &self,
-            _request: Request<tonic::Streaming<BytesMessage>>,
+            request: Request<tonic::Streaming<BytesMessage>>,
         ) -> Result<Response<Self::SessionStream>, Status> {
-            Err(Status::unimplemented("test service"))
+            let Some(progress) = &self.progress else {
+                return Err(Status::unimplemented("test service"));
+            };
+            let closed = Arc::clone(&progress.session_closed);
+            let mut inbound = request.into_inner();
+            tokio::spawn(async move {
+                while let Ok(Some(_)) = inbound.message().await {}
+                closed.notify_one();
+            });
+            Ok(Response::new(Box::pin(futures_util::stream::pending())))
         }
 
         async fn list_workers(
@@ -1636,14 +1998,22 @@ mod tests {
         solve_error: Option<Status>,
         solve_pending: bool,
     ) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        start_control(TestControl {
+            solve_error,
+            solve_pending,
+            progress: None,
+        })
+        .await
+    }
+
+    async fn start_control(
+        control: TestControl,
+    ) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown_sender, shutdown_receiver) = oneshot::channel();
         let server = Server::builder()
-            .add_service(ControlServer::new(TestControl {
-                solve_error,
-                solve_pending,
-            }))
+            .add_service(ControlServer::new(control))
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                 let _ = shutdown_receiver.await;
             });
@@ -1662,6 +2032,379 @@ mod tests {
         handle.await.unwrap();
     }
 
+    fn progress_args() -> (
+        ImageRegistryOutput,
+        ImageBuildFrontendOptions,
+        ImageBuildLoadInput,
+    ) {
+        (
+            ImageRegistryOutput::builder("example.invalid/image")
+                .push(true)
+                .consume(),
+            ImageBuildFrontendOptions::builder().build(),
+            ImageBuildLoadInput::Upload(bytes::Bytes::new()),
+        )
+    }
+
+    fn test_progress(
+        driver: &TestDriver,
+    ) -> impl futures_core::Stream<Item = Result<StatusResponse, GrpcError>> + Send + '_ {
+        let (output, frontend, input) = progress_args();
+        registry_with_progress(
+            driver,
+            move |session_id, services| async move { driver.grpc_handle(&session_id, services).await },
+            output,
+            frontend,
+            input,
+            None,
+            None,
+        )
+    }
+
+    async fn progress_server(
+        progress: Arc<TestProgress>,
+        solve_error: Option<Status>,
+    ) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        start_control(TestControl {
+            solve_error,
+            solve_pending: false,
+            progress: Some(progress),
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn progress_yields_live_updates_and_drains_after_solve() {
+        let state = Arc::new(TestProgress {
+            solve_gate: Some(Notify::new()),
+            tail_gate: Some(Notify::new()),
+            ..Default::default()
+        });
+        let (addr, shutdown, server) = progress_server(Arc::clone(&state), None).await;
+        let driver = test_driver(addr);
+        let mut stream = Box::pin(test_progress(&driver));
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            progress_batch("build")
+        );
+        assert_eq!(driver.teardown.calls.load(Ordering::SeqCst), 0);
+        state.solve_gate.as_ref().unwrap().notify_one();
+        let drain = Arc::new(Notify::new());
+        POST_SOLVE_DRAIN.scope(Arc::clone(&drain), async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    item = stream.next() => panic!("progress ended before the trailing batch: {item:?}"),
+                    () = drain.notified() => {}
+                }
+            }).await.unwrap();
+        }).await;
+        state.tail_gate.as_ref().unwrap().notify_one();
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            progress_batch("push")
+        );
+        assert!(stream.next().await.is_none());
+        assert_eq!(driver.teardown.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *state.solve_refs.lock().unwrap(),
+            *state.status_refs.lock().unwrap()
+        );
+        stop_test_server(shutdown, server).await;
+    }
+
+    #[tokio::test]
+    async fn progress_waits_for_solve_after_status_eof_and_uses_distinct_refs() {
+        let state = Arc::new(TestProgress {
+            solve_gate: Some(Notify::new()),
+            ..Default::default()
+        });
+        let (addr, shutdown, server) = progress_server(Arc::clone(&state), None).await;
+        let driver = test_driver(addr);
+        let mut first = Box::pin(test_progress(&driver));
+        let mut second = Box::pin(test_progress(&driver));
+        let (first_batch, second_batch) = tokio::join!(first.next(), second.next());
+        assert_eq!(first_batch.unwrap().unwrap(), progress_batch("build"));
+        assert_eq!(second_batch.unwrap().unwrap(), progress_batch("build"));
+        assert!(first.next().now_or_never().is_none());
+        assert!(second.next().now_or_never().is_none());
+        let mut status_refs = state.status_refs.lock().unwrap().clone();
+        status_refs.sort();
+        assert_eq!(status_refs.len(), 2);
+        assert_ne!(status_refs[0], status_refs[1]);
+        let mut solve_refs = state.solve_refs.lock().unwrap().clone();
+        solve_refs.sort();
+        assert_eq!(solve_refs, status_refs);
+        state.solve_gate.as_ref().unwrap().notify_waiters();
+        let (first_end, second_end) = tokio::join!(first.next(), second.next());
+        assert!(first_end.is_none());
+        assert!(second_end.is_none());
+        assert_eq!(driver.teardown.calls.load(Ordering::SeqCst), 2);
+        stop_test_server(shutdown, server).await;
+    }
+
+    #[tokio::test]
+    async fn progress_operation_errors_precede_teardown_errors() {
+        for (state, solve_error, expected) in [
+            (
+                TestProgress {
+                    hold_headers: true,
+                    solve_gate: Some(Notify::new()),
+                    ..Default::default()
+                },
+                Some(Status::internal("solve failure")),
+                "solve failure",
+            ),
+            (
+                TestProgress {
+                    status_error: Some(Status::aborted("status failure")),
+                    solve_gate: Some(Notify::new()),
+                    ..Default::default()
+                },
+                None,
+                "status failure",
+            ),
+            (TestProgress::default(), None, "teardown failure"),
+        ] {
+            let state = Arc::new(state);
+            let (addr, shutdown, server) = progress_server(Arc::clone(&state), solve_error).await;
+            let mut driver = test_driver(addr);
+            driver.teardown.error = Some(Status::unavailable("teardown failure"));
+            let mut stream = Box::pin(test_progress(&driver));
+            if expected == "solve failure" {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while state.status_refs.lock().unwrap().is_empty() {
+                        tokio::select! {
+                            biased;
+                            item = stream.next() => panic!("unexpected progress: {item:?}"),
+                            () = tokio::task::yield_now() => {}
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                state.solve_gate.as_ref().unwrap().notify_one();
+            }
+            let error = loop {
+                match stream.next().await.unwrap() {
+                    Ok(_) => {}
+                    Err(error) => break error,
+                }
+            };
+            assert!(matches!(error, GrpcError::TonicStatus { err } if err.message() == expected));
+            assert!(stream.next().await.is_none());
+            assert_eq!(driver.teardown.calls.load(Ordering::SeqCst), 1);
+            if expected != "teardown failure" {
+                tokio::time::timeout(Duration::from_secs(2), state.rpc_dropped.notified())
+                    .await
+                    .unwrap();
+            }
+            stop_test_server(shutdown, server).await;
+        }
+
+        let mut driver = failing_test_driver();
+        driver.teardown.error = Some(Status::unavailable("teardown failure"));
+        let mut stream = Box::pin(test_progress(&driver));
+        assert!(
+            matches!(stream.next().await.unwrap(), Err(GrpcError::TonicStatus { err }) if err.message() == "grpc setup failed")
+        );
+        assert_eq!(driver.teardown.calls.load(Ordering::SeqCst), 1);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_timeout_covers_each_pending_read_after_solve() {
+        for reading_headers in [true, false] {
+            let solve =
+                std::future::ready(Ok(tonic::Response::new(SolveResponse::default()))).fuse();
+            tokio::pin!(solve);
+            if !reading_headers {
+                read_progress(solve.as_mut(), std::future::ready(Ok(())))
+                    .await
+                    .unwrap();
+                tokio::time::advance(STATUS_DRAIN_TIMEOUT * 2).await;
+                read_progress(solve.as_mut(), std::future::ready(Ok(())))
+                    .await
+                    .unwrap();
+            }
+            let started = tokio::time::Instant::now();
+            let result =
+                read_progress(solve.as_mut(), std::future::pending::<Result<(), Status>>()).await;
+            assert!(
+                matches!(result, Err(GrpcError::TonicStatus { err }) if err.code() == tonic::Code::DeadlineExceeded)
+            );
+            assert_eq!(started.elapsed(), STATUS_DRAIN_TIMEOUT);
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_drop_cancels_remote_session_and_solve() {
+        let state = Arc::new(TestProgress {
+            solve_gate: Some(Notify::new()),
+            tail_gate: Some(Notify::new()),
+            ..Default::default()
+        });
+        let (addr, shutdown, server) = progress_server(Arc::clone(&state), None).await;
+        let driver = buildkitd::BuildkitDaemon::new(
+            Endpoint::from_shared(format!("http://{addr}")).unwrap(),
+        );
+        let (output, frontend, input) = progress_args();
+        let stream = driver.registry_with_progress(output, frontend, input, None, None);
+        fn assert_send(_: &impl Send) {}
+        assert_send(&stream);
+        let mut stream = Box::pin(stream);
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            progress_batch("build")
+        );
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), state.session_closed.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), state.rpc_dropped.notified())
+            .await
+            .unwrap();
+        stop_test_server(shutdown, server).await;
+    }
+
+    #[tokio::test]
+    async fn progress_drop_during_setup_runs_teardown() {
+        let mut driver = pending_test_driver();
+        let started = Arc::new(Notify::new());
+        driver.teardown.started = Some(Arc::clone(&started));
+        let mut stream = Box::pin(test_progress(&driver));
+        assert!(stream.next().now_or_never().is_none());
+        assert_eq!(driver.session_ids.lock().unwrap().len(), 1);
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        assert_eq!(driver.teardown.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn progress_cleanup_falls_back_when_worker_cannot_receive_payload() {
+        let teardown = TestTearDown::default();
+        let mut cleanup = ProgressCleanupGuard(Some(ProgressCleanup {
+            bridge: None,
+            handler: Arc::new(teardown.clone()),
+        }));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (payload_tx, payload_rx) = oneshot::channel();
+        drop(payload_rx);
+        ready_tx
+            .send(payload_tx)
+            .unwrap_or_else(|_| panic!("ready receiver disappeared"));
+        let (_result_tx, result_rx) = oneshot::channel();
+        cleanup
+            .finish_with_worker(ready_rx, result_rx)
+            .await
+            .unwrap();
+        drop(cleanup);
+        assert_eq!(teardown.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn progress_spawn_failure_fallback_survives_runtime_shutdown() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Arc::new(Notify::new());
+        let teardown = TestTearDown {
+            started: Some(Arc::clone(&started)),
+            ..Default::default()
+        };
+        let payload = Mutex::new(Some(ProgressCleanup {
+            bridge: None,
+            handler: Arc::new(teardown.clone()),
+        }));
+
+        {
+            let _entered = runtime.enter();
+            // Exercise the worker spawn failure path without exhausting OS threads.
+            ProgressCleanupGuard::fallback(&payload);
+        }
+        assert!(payload.lock().unwrap().is_none());
+        assert_eq!(teardown.calls.load(Ordering::SeqCst), 0);
+        drop(runtime);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), started.notified())
+                    .await
+                    .unwrap();
+            });
+        assert_eq!(teardown.calls.load(Ordering::SeqCst), 1);
+    }
+
+    async fn hold_session_bridge() -> (SessionBridge, std::sync::mpsc::Sender<()>) {
+        let (started, running) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let bridge = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+            Ok((0, 0))
+        });
+        running.await.unwrap();
+        (SessionBridge(bridge), release)
+    }
+
+    #[tokio::test]
+    async fn progress_cleanup_keeps_ownership_after_waiter_drops() {
+        let (bridge, release) = hold_session_bridge().await;
+        let started = Arc::new(Notify::new());
+        let teardown = TestTearDown {
+            started: Some(Arc::clone(&started)),
+            ..Default::default()
+        };
+        let mut cleanup = ProgressCleanupGuard(Some(ProgressCleanup {
+            bridge: Some(bridge),
+            handler: Arc::new(teardown.clone()),
+        }));
+        let (ready, result) = ProgressCleanupGuard::start_worker(Arc::default());
+        let sender = ready.await.unwrap();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        ready_tx
+            .send(sender)
+            .unwrap_or_else(|_| panic!("ready receiver disappeared"));
+
+        let mut finishing = Box::pin(cleanup.finish_with_worker(ready_rx, result));
+        assert!(finishing.as_mut().now_or_never().is_none());
+        drop(finishing);
+        assert!(cleanup.0.is_none());
+        drop(cleanup);
+
+        assert_eq!(teardown.calls.load(Ordering::SeqCst), 0);
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        assert_eq!(teardown.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_cleanup_runs_teardown_after_bridge_join_timeout() {
+        let (bridge, release) = hold_session_bridge().await;
+        let teardown = TestTearDown::default();
+        let mut cleanup = ProgressCleanup {
+            bridge: Some(bridge),
+            handler: Arc::new(teardown.clone()),
+        };
+        let finishing = cleanup.run();
+        tokio::pin!(finishing);
+        assert!(finishing.as_mut().now_or_never().is_none());
+        tokio::time::advance(SESSION_CLOSE_TIMEOUT).await;
+        let result = finishing.await;
+        release.send(()).unwrap();
+        assert!(
+            matches!(result, Err(GrpcError::TonicStatus { err }) if err.message() == "BuildKit session bridge did not close")
+        );
+        assert_eq!(teardown.calls.load(Ordering::SeqCst), 1);
+    }
+
     fn test_driver(address: SocketAddr) -> TestDriver {
         TestDriver {
             endpoint: Endpoint::from_shared(format!("http://{address}")).unwrap(),
@@ -1670,6 +2413,7 @@ mod tests {
             setup_panic: false,
             session_ids: Arc::new(Mutex::new(Vec::new())),
             service_names: Arc::new(Mutex::new(Vec::new())),
+            teardown: TestTearDown::default(),
         }
     }
 
@@ -1681,6 +2425,7 @@ mod tests {
             setup_panic: false,
             session_ids: Arc::new(Mutex::new(Vec::new())),
             service_names: Arc::new(Mutex::new(Vec::new())),
+            teardown: TestTearDown::default(),
         }
     }
 
@@ -1692,6 +2437,7 @@ mod tests {
             setup_panic: false,
             session_ids: Arc::new(Mutex::new(Vec::new())),
             service_names: Arc::new(Mutex::new(Vec::new())),
+            teardown: TestTearDown::default(),
         }
     }
 
@@ -1703,6 +2449,7 @@ mod tests {
             setup_panic: true,
             session_ids: Arc::new(Mutex::new(Vec::new())),
             service_names: Arc::new(Mutex::new(Vec::new())),
+            teardown: TestTearDown::default(),
         }
     }
 
