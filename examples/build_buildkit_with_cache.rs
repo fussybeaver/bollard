@@ -1,12 +1,12 @@
 //! Builds and pushes an image using a named persistent BuildKit builder.
-#![allow(unused_variables, unused_mut, unused_imports)]
 
 #[cfg(feature = "buildkit_providerless")]
 mod common;
 
 #[cfg(feature = "buildkit_providerless")]
-use bollard::grpc::registry::ImageRegistryOutput;
-use bollard::Docker;
+use bollard::{grpc::registry::ImageRegistryOutput, Docker};
+#[cfg(feature = "buildkit_providerless")]
+use futures_util::TryStreamExt;
 
 #[cfg(feature = "buildkit_providerless")]
 use bollard_buildkit_proto::moby::buildkit::v1::CacheOptionsEntry;
@@ -15,12 +15,18 @@ use bollard_buildkit_proto::moby::buildkit::v1::CacheOptionsEntry;
 async fn main() {
     #[cfg(feature = "buildkit_providerless")]
     {
-        let mut docker = Docker::connect_with_socket_defaults().unwrap();
+        let docker = Docker::connect_with_socket_defaults().unwrap();
 
-        let dockerfile = String::from(
-            "FROM localhost:5000/alpine as builder1
+        let registry_addr = if let Ok(addr) = std::env::var("REGISTRY_HTTP_ADDR") {
+            addr
+        } else {
+            panic!("Please set the REGISTRY_HTTP_ADDR environment variable");
+        };
+
+        let dockerfile = format!(
+            "FROM {registry_addr}/alpine as builder1
     RUN touch bollard.txt
-    FROM localhost:5000/alpine as builder2
+    FROM {registry_addr}/alpine as builder2
     RUN --mount=type=bind,from=builder1,target=mnt cp mnt/bollard.txt buildkit-bollard.txt
     ENTRYPOINT ls buildkit-bollard.txt
     ",
@@ -34,12 +40,6 @@ async fn main() {
         .unwrap();
 
         let name = "bollard-buildkit-with-cache-example";
-
-        let registry_addr = if let Ok(addr) = std::env::var("REGISTRY_HTTP_ADDR") {
-            addr
-        } else {
-            panic!("Please set the REGISTRY_HTTP_ADDR environment variable");
-        };
 
         let mut cache_attrs = std::collections::HashMap::new();
         cache_attrs.insert(String::from("mode"), String::from("max"));
@@ -61,10 +61,10 @@ async fn main() {
             .pull(true)
             .build();
 
-        let output =
-            ImageRegistryOutput::builder(&format!("{}/{}:latest", registry_addr, name)).consume();
+        let output = ImageRegistryOutput::builder(&format!("{registry_addr}/{name}:latest"))
+            .push(true)
+            .consume();
 
-        // let mut driver = bollard::grpc::driver::moby::Moby::new(&docker);
         use bollard::grpc::driver::docker_container::DockerContainerLifecycle;
 
         let mut buildkit_builder =
@@ -84,21 +84,24 @@ async fn main() {
             ..Default::default()
         };
         let mut creds_hsh = std::collections::HashMap::new();
-        creds_hsh.insert("localhost:5000", credentials);
+        creds_hsh.insert(registry_addr.as_str(), credentials);
 
-        bollard::grpc::driver::Image::registry(
-            &driver,
-            output,
-            frontend_opts,
-            load_input,
-            Some(creds_hsh),
-            None,
-        )
-        .await
-        .unwrap();
+        let build_result = driver
+            .registry_with_progress(output, frontend_opts, load_input, Some(creds_hsh), None)
+            .try_for_each(|batch| async move {
+                for vertex in batch.vertexes {
+                    println!("{}", vertex.name);
+                }
+                for status in batch.statuses {
+                    println!("{}", status.id);
+                }
+                Ok(())
+            })
+            .await;
 
         // Persistent builders retain their daemon and state volume until explicitly stopped or
         // removed. Stop this example's daemon so rerunning it does not leave it active.
-        driver.stop().await.unwrap();
+        let stop_result = driver.stop().await;
+        build_result.and(stop_result).unwrap();
     }
 }

@@ -548,16 +548,8 @@ impl super::Driver for DockerContainer {
         session_id: &str,
         services: Vec<GrpcServer>,
     ) -> Result<super::GrpcHandle, GrpcError> {
-        let channel = Endpoint::try_from("http://[::]:50051")?
-            .connect_with_connector(DockerContainerConnector {
-                client: Docker::clone(&self.docker),
-                name: String::clone(&self.name),
-            })
-            .await?;
-
-        let channel = BuildkitChannel::new(channel);
-
-        channel.grpc_handle(session_id, services).await
+        self.open_session(session_id, services, super::SessionMode::Direct)
+            .await
     }
 
     fn begin_solve(&self) -> Result<Box<dyn super::DriverTearDownHandler>, GrpcError> {
@@ -587,6 +579,57 @@ impl super::Driver for DockerContainer {
 }
 
 impl DockerContainer {
+    async fn open_session(
+        &self,
+        session_id: &str,
+        services: Vec<GrpcServer>,
+        mode: super::SessionMode,
+    ) -> Result<super::GrpcHandle, GrpcError> {
+        let channel = Endpoint::try_from("http://[::]:50051")?
+            .connect_with_connector(DockerContainerConnector {
+                client: Docker::clone(&self.docker),
+                name: String::clone(&self.name),
+            })
+            .await?;
+
+        let channel = BuildkitChannel::new(channel);
+
+        channel.open_session(session_id, services, mode).await
+    }
+
+    /// Stream BuildKit progress while building and exporting an image.
+    ///
+    /// The build starts when the stream is polled. Set
+    /// [`ImageRegistryOutputBuilder::push(true)`](crate::grpc::registry::ImageRegistryOutputBuilder::push)
+    /// to publish the image. Consume the stream until the first error or clean EOF.
+    /// Clean EOF indicates that the solve, progress drain, and cleanup succeeded.
+    /// Dropping the stream requests asynchronous cancellation and cleanup.
+    /// The image may already be published when cancellation, a status error,
+    /// or a cleanup error occurs.
+    pub fn registry_with_progress<'a>(
+        &'a self,
+        output: ImageRegistryOutput,
+        frontend_opts: ImageBuildFrontendOptions,
+        load_input: ImageBuildLoadInput,
+        credentials: Option<HashMap<&'a str, DockerCredentials>>,
+        build_ref: Option<BuildRef>,
+    ) -> impl futures_core::Stream<Item = Result<crate::moby::buildkit::v1::StatusResponse, GrpcError>>
+           + Send
+           + 'a {
+        super::registry_with_progress(
+            self,
+            move |session_id, services| async move {
+                self.open_session(&session_id, services, super::SessionMode::Cancellable)
+                    .await
+            },
+            output,
+            frontend_opts,
+            load_input,
+            credentials,
+            build_ref,
+        )
+    }
+
     fn admit_ephemeral_solve(
         &self,
         handler: Box<dyn super::DriverTearDownHandler>,
@@ -1678,6 +1721,16 @@ mod tests {
         let mut builder = builder();
         builder.lifecycle(DockerContainerLifecycle::StopAfterSolve);
 
+        let stream = builder.inner.registry_with_progress(
+            ImageRegistryOutput::builder("example.invalid/image").consume(),
+            ImageBuildFrontendOptions::builder().build(),
+            ImageBuildLoadInput::Upload(bytes::Bytes::new()),
+            None,
+            None,
+        );
+        fn assert_send(_: &impl Send) {}
+        assert_send(&stream);
+        drop(stream);
         assert!(builder.inner.begin_solve().is_ok());
         let error = match builder.inner.begin_solve() {
             Ok(_) => panic!("ephemeral lifecycle admitted a second solve"),
