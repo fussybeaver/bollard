@@ -123,7 +123,7 @@ pub enum GrpcAuthError {
     SerdeUrlEncodedError {
         /// The serde urlencoded error
         #[from]
-        err: serde_urlencoded::ser::Error,
+        err: serde_html_form::ser::Error,
     },
     /// Failure to parse the URL when building the URL to authenticate with the registry
     #[error("Failure parsing the registry url for GRPC authentication")]

@@ -150,7 +150,7 @@ pub enum Error {
     URLEncodedError {
         /// The original error emitted.
         #[from]
-        err: serde_urlencoded::ser::Error,
+        err: serde_html_form::ser::Error,
     },
     /// Error encountered when parsing a URL
     #[error("Unable to parse URL: {}", err)]

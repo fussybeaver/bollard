@@ -55,6 +55,16 @@ pub(crate) fn check_dot_segments(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
+// Keep rejecting list-valued options that the old encoder could not serialize.
+// In particular, dropping an empty list must not broaden an image deletion.
+pub(crate) fn reject_unsupported_query_list(is_present: bool) -> Result<(), Error> {
+    if is_present {
+        let err = <serde_html_form::ser::Error as serde::ser::Error>::custom("unsupported value");
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct Uri<'a> {
     encoded: Cow<'a, str>,
@@ -96,7 +106,7 @@ impl<'a> Uri<'a> {
         if let Some(pairs) = query {
             trace!("pairs: {}", serde_json::to_string(&pairs)?);
 
-            let qs = serde_urlencoded::to_string(pairs)?;
+            let qs = serde_html_form::to_string(pairs)?;
             url.set_query(Some(&qs));
         }
 

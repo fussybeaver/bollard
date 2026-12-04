@@ -1562,7 +1562,7 @@ impl AuthProvider {
             form.push(("access_type", "offline"));
         }
 
-        let params = serde_urlencoded::to_string(form)?;
+        let params = serde_html_form::to_string(form)?;
 
         let client = Self::ssl_client()?;
 

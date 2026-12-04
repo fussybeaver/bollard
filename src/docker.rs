@@ -1826,7 +1826,7 @@ impl Docker {
 
         let query_string = match query {
             Some(q) => {
-                let qs = serde_urlencoded::to_string(&q)?;
+                let qs = serde_html_form::to_string(&q)?;
                 if qs.is_empty() {
                     String::new()
                 } else {
@@ -1863,7 +1863,7 @@ impl Docker {
 
         let query_string = match query {
             Some(q) => {
-                let qs = serde_urlencoded::to_string(&q)?;
+                let qs = serde_html_form::to_string(&q)?;
                 if qs.is_empty() {
                     String::new()
                 } else {
