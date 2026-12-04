@@ -10,6 +10,7 @@ use super::Docker;
 use crate::docker::BodyType;
 use crate::errors::Error;
 use crate::models::*;
+use crate::uri::reject_unsupported_query_list;
 
 /// Result of the [`Docker::ping_info`] method — the daemon-advertised `/_ping`
 /// response headers that the body-only [`Docker::ping`] discards. Mirrors the
@@ -279,12 +280,14 @@ impl Docker {
     ) -> Result<SystemDataUsageResponse, Error> {
         let url = "/system/df";
 
-        let req = self.build_request(
-            url,
-            Builder::new().method(Method::GET),
-            options,
-            Ok(BodyType::Left(Full::new(Bytes::new()))),
-        );
+        let payload = reject_unsupported_query_list(
+            options
+                .as_ref()
+                .is_some_and(|options| options._type.is_some()),
+        )
+        .map(|()| BodyType::Left(Full::new(Bytes::new())));
+
+        let req = self.build_request(url, Builder::new().method(Method::GET), options, payload);
 
         self.process_into_value(req).await
     }

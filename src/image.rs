@@ -21,7 +21,7 @@ use crate::auth::{DockerCredentials, DockerCredentialsHeader};
 use crate::docker::{body_try_stream, BodyType};
 use crate::errors::Error;
 use crate::models::*;
-use crate::uri::escape_reference;
+use crate::uri::{escape_reference, reject_unsupported_query_list};
 
 enum ImageBuildBuildkitEither {
     #[allow(dead_code)]
@@ -408,11 +408,19 @@ impl Docker {
     ) -> Result<Vec<ImageDeleteResponseItem>, Error> {
         let url = format!("/images/{}", escape_reference(image_name));
 
+        let options = options.map(Into::into);
+        let payload = reject_unsupported_query_list(
+            options
+                .as_ref()
+                .is_some_and(|options| options.platforms.is_some()),
+        )
+        .map(|()| BodyType::Left(Full::new(Bytes::new())));
+
         let req = self.build_request_with_registry_auth(
             &url,
             Builder::new().method(Method::DELETE),
-            options.map(Into::into),
-            Ok(BodyType::Left(Full::new(Bytes::new()))),
+            options,
+            payload,
             DockerCredentialsHeader::Auth(credentials),
         );
         self.process_into_value(req).await
@@ -1185,13 +1193,16 @@ impl Docker {
         root_fs: BodyType,
         credentials: Option<HashMap<String, DockerCredentials>>,
     ) -> impl Stream<Item = Result<BuildInfo, Error>> {
+        let options = options.into();
+        let payload = reject_unsupported_query_list(options.platform.is_some()).map(|()| root_fs);
+
         let req = self.build_request_with_registry_auth(
             "/images/load",
             Builder::new()
                 .method(Method::POST)
                 .header(CONTENT_TYPE, "application/x-tar"),
-            Some(options.into()),
-            Ok(root_fs),
+            Some(options),
+            payload,
             DockerCredentialsHeader::Config(credentials),
         );
 
@@ -1278,13 +1289,17 @@ impl Docker {
         // map_err to std::io::Error to use body_try_stream
         let stream = root_fs.map(|res| res.map_err(|e| std::io::Error::other(e)));
 
+        let options = options.into();
+        let payload = reject_unsupported_query_list(options.platform.is_some())
+            .map(|()| body_try_stream(stream));
+
         let req = self.build_request_with_registry_auth(
             "/images/load",
             Builder::new()
                 .method(Method::POST)
                 .header(CONTENT_TYPE, "application/json"),
-            Some(options.into()),
-            Ok(body_try_stream(stream)),
+            Some(options),
+            payload,
             DockerCredentialsHeader::Config(credentials),
         );
 
@@ -1344,6 +1359,28 @@ mod tests {
                     req
                 });
         (docker, query)
+    }
+
+    #[tokio::test]
+    async fn remove_image_rejects_platform_lists_without_sending_a_request() {
+        let (docker, query) = export_mock();
+
+        for platforms in [vec![], vec![PLATFORM.to_string()]] {
+            let options = crate::query_parameters::RemoveImageOptions {
+                platforms: Some(platforms),
+                ..Default::default()
+            };
+            let error = docker
+                .remove_image("hello-world", Some(options), None)
+                .await
+                .unwrap_err();
+
+            assert!(matches!(
+                error,
+                crate::errors::Error::URLEncodedError { .. }
+            ));
+            assert!(query.lock().unwrap().is_none());
+        }
     }
 
     #[tokio::test]
