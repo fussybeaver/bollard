@@ -110,6 +110,7 @@ glob = { version = "0.3", optional = true }
 regex = { version = "1.13", optional = true }
 
 [dev-dependencies]
+base16ct = { version = "1", features = ["alloc"] }
 flate2 = "1.0"
 prost = "0.14"
 sha2 = "0.11"
