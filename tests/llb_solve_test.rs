@@ -70,7 +70,7 @@ fn minimal_mkfile_definition() -> pb::Definition {
 fn operation_digest(operation: &pb::Op) -> String {
     format!(
         "sha256:{}",
-        hex::encode(Sha256::digest(operation.encode_to_vec()))
+        base16ct::lower::encode_string(&Sha256::digest(operation.encode_to_vec()))
     )
 }
 
@@ -86,7 +86,10 @@ fn source_operation(identifier: impl Into<String>) -> (Vec<u8>, String) {
         ..Default::default()
     };
     let bytes = operation.encode_to_vec();
-    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+    let digest = format!(
+        "sha256:{}",
+        base16ct::lower::encode_string(&Sha256::digest(&bytes))
+    );
     (bytes, digest)
 }
 
@@ -143,7 +146,10 @@ fn local_source_copy_definition_with_patterns(
     let root_bytes = root_operation.encode_to_vec();
     let wrapper_operation = pb::Op {
         inputs: vec![pb::Input {
-            digest: format!("sha256:{}", hex::encode(Sha256::digest(&root_bytes))),
+            digest: format!(
+                "sha256:{}",
+                base16ct::lower::encode_string(&Sha256::digest(&root_bytes))
+            ),
             index: 0,
         }],
         ..Default::default()

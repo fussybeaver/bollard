@@ -55,7 +55,7 @@ webpki = ["ssl", "dep:webpki-roots"]
 chrono = ["dep:chrono", "bollard-stubs/chrono"]
 time = ["dep:time", "bollard-stubs/time"]
 http = ["hyper-util"]
-pipe = ["hyper-util", "hyperlocal", "hyper-named-pipe"]
+pipe = ["hyper-util", "hyperlocal", "hyper-named-pipe", "dep:base16ct"]
 ssh = ["hyper-util", "openssh", "tower-service", "tokio/sync"]
 # Enable WebSocket support for container attach
 websocket = ["tokio-tungstenite"]
@@ -71,7 +71,7 @@ bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"], optional = true }
 futures-core = "0.3"
 futures-util = "0.3"
-hex = "0.4"
+base16ct = { version = "1", features = ["alloc"], optional = true }
 home = { version = "0.5", optional = true }
 http = "1.1"
 http-body-util = "0.1"
@@ -110,6 +110,7 @@ glob = { version = "0.3", optional = true }
 regex = { version = "1.13", optional = true }
 
 [dev-dependencies]
+base16ct = { version = "1", features = ["alloc"] }
 flate2 = "1.0"
 prost = "0.14"
 sha2 = "0.11"

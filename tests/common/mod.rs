@@ -511,7 +511,7 @@ pub mod buildkit_test {
     }
 
     fn ops_proto_sha256() -> String {
-        hex::encode(Sha256::digest(OPS_PROTO_BYTES))
+        base16ct::lower::encode_string(&Sha256::digest(OPS_PROTO_BYTES))
     }
 
     fn buildkit_commit(output: &str) -> Option<&str> {

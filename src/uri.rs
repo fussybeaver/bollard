@@ -121,9 +121,13 @@ impl<'a> Uri<'a> {
             #[cfg(feature = "ssl_providerless")]
             ClientType::SSL => socket.as_ref().to_string_lossy().into_owned(),
             #[cfg(all(feature = "pipe", unix))]
-            ClientType::Unix => hex::encode(socket.as_ref().to_string_lossy().as_bytes()),
+            ClientType::Unix => {
+                base16ct::lower::encode_string(socket.as_ref().to_string_lossy().as_bytes())
+            }
             #[cfg(all(feature = "pipe", windows))]
-            ClientType::NamedPipe => hex::encode(socket.as_ref().to_string_lossy().as_bytes()),
+            ClientType::NamedPipe => {
+                base16ct::lower::encode_string(socket.as_ref().to_string_lossy().as_bytes())
+            }
             #[cfg(feature = "ssh")]
             ClientType::Ssh => socket.as_ref().to_string_lossy().into_owned(),
             ClientType::Custom { .. } => socket.as_ref().to_string_lossy().into_owned(),
