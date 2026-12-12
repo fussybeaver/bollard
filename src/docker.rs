@@ -608,6 +608,10 @@ impl Docker {
         let client_addr = addr.replacen("tcp://", "", 1).replacen("https://", "", 1);
         let root_store = server_root_store(ssl_ca)?;
 
+        #[allow(
+            deprecated,
+            reason = "Preserve Rustls provider selection until it can be migrated separately"
+        )]
         let config = rustls::ClientConfig::builder()
             .with_root_certificates(root_store)
             .with_client_cert_resolver(Arc::new(DockerClientCertResolver {

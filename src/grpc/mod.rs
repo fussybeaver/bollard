@@ -1507,6 +1507,10 @@ impl AuthProvider {
 
     fn ssl_client(
     ) -> Result<Client<hyper_rustls::HttpsConnector<HttpConnector>, BodyType>, GrpcAuthError> {
+        #[allow(
+            deprecated,
+            reason = "Preserve Rustls provider selection until it can be migrated separately"
+        )]
         let builder = rustls::ClientConfig::builder_with_protocol_versions(ALL_VERSIONS);
 
         #[cfg(not(any(feature = "test_ssl", feature = "webpki")))]

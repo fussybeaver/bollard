@@ -102,6 +102,10 @@ fn platform_root() -> &'static Ca {
 /// Serve one HTTPS connection on 127.0.0.1 that answers any request with `OK`.
 fn serve_once(cert: &Certificate, key: &KeyPair) -> u16 {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    #[allow(
+        deprecated,
+        reason = "Preserve Rustls provider selection until it can be migrated separately"
+    )]
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert.der().clone()], key)
