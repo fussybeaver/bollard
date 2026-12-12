@@ -6,9 +6,13 @@ use bollard_buildkit_proto::{
     health::health_server::HealthServer, moby::buildkit::v1::control_client::ControlClient,
 };
 use futures_core::Future;
-use futures_util::TryStreamExt;
+use futures_util::{
+    future::{AbortHandle, Abortable},
+    TryStreamExt,
+};
 use log::{error, trace};
 
+use tokio::io::AsyncRead;
 use tonic::transport::Channel;
 
 use crate::grpc::{
@@ -18,7 +22,7 @@ use crate::grpc::{
 
 use crate::grpc::error::GrpcError;
 
-use super::DriverInterceptor;
+use super::{DriverInterceptor, SessionAbort, SessionMode};
 
 const DUPLEX_BUF_SIZE: usize = 8 * 1024;
 
@@ -34,13 +38,12 @@ impl BuildkitChannel {
     pub fn new(channel: Channel) -> Self {
         Self { channel }
     }
-}
 
-impl super::Driver for BuildkitChannel {
-    async fn grpc_handle(
+    pub(super) async fn open_session(
         &self,
         session_id: &str,
         services: Vec<crate::grpc::GrpcServer>,
+        mode: SessionMode,
     ) -> Result<super::GrpcHandle, crate::grpc::error::GrpcError> {
         let metadata_grpc_method: Vec<String> = services.iter().flat_map(|s| s.names()).collect();
 
@@ -60,9 +63,16 @@ impl super::Driver for BuildkitChannel {
         let stream = session_client.session(streamreader).await?;
         let stream = stream.into_inner().map_err(std::io::Error::other);
 
-        let asyncreader = IntoAsyncRead::new(stream);
+        let (read, session_abort): (Pin<Box<dyn AsyncRead + Send>>, _) = match mode {
+            SessionMode::Direct => (Box::pin(IntoAsyncRead::new(stream)), None),
+            SessionMode::Cancellable => {
+                let (abort, registration) = AbortHandle::new_pair();
+                let read = IntoAsyncRead::new(Abortable::new(stream, registration));
+                (Box::pin(read), Some(SessionAbort(abort)))
+            }
+        };
         let transport = GrpcTransport {
-            read: Box::pin(asyncreader),
+            read,
             write: Box::pin(asyncwriter),
         };
 
@@ -87,7 +97,20 @@ impl super::Driver for BuildkitChannel {
             }
         });
 
-        Ok(super::GrpcHandle::new(self.channel.clone(), interceptor))
+        let mut handle = super::GrpcHandle::new(self.channel.clone(), interceptor);
+        handle.session_abort = session_abort;
+        Ok(handle)
+    }
+}
+
+impl super::Driver for BuildkitChannel {
+    async fn grpc_handle(
+        &self,
+        session_id: &str,
+        services: Vec<crate::grpc::GrpcServer>,
+    ) -> Result<super::GrpcHandle, GrpcError> {
+        self.open_session(session_id, services, SessionMode::Direct)
+            .await
     }
 
     fn begin_solve(&self) -> Result<Box<dyn super::DriverTearDownHandler>, GrpcError> {

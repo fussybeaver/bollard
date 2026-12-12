@@ -27,6 +27,50 @@ pub struct BuildkitDaemon {
 }
 
 impl BuildkitDaemon {
+    async fn open_session(
+        &self,
+        session_id: &str,
+        services: Vec<super::GrpcServer>,
+        mode: super::SessionMode,
+    ) -> Result<super::GrpcHandle, GrpcError> {
+        let channel = self.uri.connect().await?;
+        let channel = BuildkitChannel::new(channel);
+
+        channel.open_session(session_id, services, mode).await
+    }
+
+    /// Stream BuildKit progress while building and exporting an image.
+    ///
+    /// The build starts when the stream is polled. Set
+    /// [`ImageRegistryOutputBuilder::push(true)`](crate::grpc::registry::ImageRegistryOutputBuilder::push)
+    /// to publish the image. Consume the stream until the first error or clean EOF.
+    /// A successful stream emits one [`SolveEvent::Done`](super::SolveEvent::Done)
+    /// after all progress events and configured teardown, followed by EOF.
+    /// Dropping the stream requests cancellation and session closure.
+    /// The standalone daemon and its state remain available for other builds.
+    /// An image already pushed to a registry remains there.
+    pub fn registry_with_progress<'a>(
+        &'a self,
+        output: ImageRegistryOutput,
+        frontend_opts: ImageBuildFrontendOptions,
+        load_input: ImageBuildLoadInput,
+        credentials: Option<HashMap<&'a str, DockerCredentials>>,
+        build_ref: Option<BuildRef>,
+    ) -> impl futures_core::Stream<Item = Result<super::SolveEvent, GrpcError>> + Send + 'a {
+        super::registry_with_progress(
+            self,
+            move |session_id, services| async move {
+                self.open_session(&session_id, services, super::SessionMode::Cancellable)
+                    .await
+            },
+            output,
+            frontend_opts,
+            load_input,
+            credentials,
+            build_ref,
+        )
+    }
+
     /// Create a [`BuildkitDaemon`] driver instance.
     pub fn new(uri: Endpoint) -> Self {
         Self { uri }
@@ -39,10 +83,8 @@ impl Driver for BuildkitDaemon {
         session_id: &str,
         services: Vec<super::GrpcServer>,
     ) -> Result<super::GrpcHandle, GrpcError> {
-        let channel = self.uri.connect().await?;
-        let channel = BuildkitChannel::new(channel);
-
-        channel.grpc_handle(session_id, services).await
+        self.open_session(session_id, services, super::SessionMode::Direct)
+            .await
     }
 
     fn begin_solve(&self) -> Result<Box<dyn DriverTearDownHandler>, GrpcError> {
