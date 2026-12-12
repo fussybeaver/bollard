@@ -4,7 +4,10 @@
 mod common;
 
 #[cfg(feature = "buildkit_providerless")]
-use bollard::{grpc::registry::ImageRegistryOutput, Docker};
+use bollard::{
+    grpc::{driver::SolveEvent, registry::ImageRegistryOutput},
+    Docker,
+};
 #[cfg(feature = "buildkit_providerless")]
 use futures_util::TryStreamExt;
 
@@ -88,12 +91,24 @@ async fn main() {
 
         let build_result = driver
             .registry_with_progress(output, frontend_opts, load_input, Some(creds_hsh), None)
-            .try_for_each(|batch| async move {
-                for vertex in batch.vertexes {
-                    println!("{}", vertex.name);
-                }
-                for status in batch.statuses {
-                    println!("{}", status.id);
+            .try_for_each(|event| async move {
+                match event {
+                    SolveEvent::Progress(batch) => {
+                        for vertex in batch.vertexes {
+                            println!("{}", vertex.name);
+                        }
+                        for status in batch.statuses {
+                            println!("{}", status.id);
+                        }
+                    }
+                    SolveEvent::Done(response) => {
+                        if let Some(digest) =
+                            response.exporter_response.get("containerimage.digest")
+                        {
+                            println!("Pushed image digest {digest}");
+                        }
+                    }
+                    _ => {}
                 }
                 Ok(())
             })

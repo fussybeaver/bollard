@@ -583,6 +583,85 @@ fn integration_test_export_buildkit_oci() {
 }
 
 #[test]
+#[cfg(all(target_os = "linux", feature = "buildkit_providerless"))]
+fn integration_test_buildkit_registry_progress() {
+    use bollard::grpc::{
+        build::{ImageBuildFrontendOptions, ImageBuildLoadInput},
+        driver::SolveEvent,
+        registry::ImageRegistryOutput,
+    };
+    use futures_util::TryStreamExt;
+
+    if std::env::var_os("DISABLE_REGISTRY").is_some() {
+        return;
+    }
+
+    async fn test(docker: Docker) -> Result<(), Error> {
+        let name = unique_builder_name("bollard_registry_progress");
+        let registry = registry_http_addr();
+        let image = format!("{registry}bollard-registry-progress:{name}");
+        let credentials = integration_test_registry_credentials();
+
+        let dockerfile = b"FROM scratch\nCOPY Dockerfile /Dockerfile\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(dockerfile.len() as u64);
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut tar = tar::Builder::new(encoder);
+        tar.append_data(&mut header, "Dockerfile", dockerfile.as_slice())?;
+        let context = tar.into_inner()?.finish()?;
+
+        let mut fixture = buildkit_test::BuildkitTestFixture::new(&docker, name);
+        let result = async {
+            let driver = fixture.bootstrap().await?;
+            let events = driver.registry_with_progress(
+                ImageRegistryOutput::builder(&image).push(true).consume(),
+                ImageBuildFrontendOptions::default(),
+                ImageBuildLoadInput::Upload(context.into()),
+                Some(std::collections::HashMap::from([(
+                    registry.trim_end_matches('/'),
+                    credentials.clone(),
+                )])),
+                None,
+            );
+            tokio::pin!(events);
+            let mut saw_progress = false;
+            let response = loop {
+                match events.try_next().await.map_err(std::io::Error::other)? {
+                    Some(SolveEvent::Progress(_)) => saw_progress = true,
+                    Some(SolveEvent::Done(response)) => break response,
+                    Some(_) => {}
+                    None => panic!("the solve ended without a Done event"),
+                }
+            };
+            assert!(saw_progress, "expected progress before Done");
+            assert!(events
+                .try_next()
+                .await
+                .map_err(std::io::Error::other)?
+                .is_none());
+
+            let digest = response
+                .exporter_response
+                .get("containerimage.digest")
+                .expect("BuildKit returned the exported image digest");
+            let published = docker
+                .inspect_registry_image(&image, Some(credentials))
+                .await?;
+            assert_eq!(
+                published.descriptor.digest.as_deref(),
+                Some(digest.as_str())
+            );
+            Ok(())
+        }
+        .await;
+        fixture.finish(result).await
+    }
+
+    connect_to_docker_and_run!(test);
+}
+
+#[test]
 #[cfg(feature = "buildkit_providerless")]
 fn integration_test_persistent_builder_multi_solve() {
     connect_to_docker_and_run!(persistent_builder_multi_solve_test);

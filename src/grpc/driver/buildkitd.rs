@@ -44,10 +44,11 @@ impl BuildkitDaemon {
     /// The build starts when the stream is polled. Set
     /// [`ImageRegistryOutputBuilder::push(true)`](crate::grpc::registry::ImageRegistryOutputBuilder::push)
     /// to publish the image. Consume the stream until the first error or clean EOF.
-    /// Clean EOF indicates that the solve, progress drain, and cleanup succeeded.
-    /// Dropping the stream requests asynchronous cancellation and cleanup.
-    /// The image may already be published when cancellation, a status error,
-    /// or a cleanup error occurs.
+    /// A successful stream emits one [`SolveEvent::Done`](super::SolveEvent::Done)
+    /// after all progress events and configured teardown, followed by EOF.
+    /// Dropping the stream requests cancellation and session closure.
+    /// The standalone daemon and its state remain available for other builds.
+    /// An image already pushed to a registry remains there.
     pub fn registry_with_progress<'a>(
         &'a self,
         output: ImageRegistryOutput,
@@ -55,9 +56,7 @@ impl BuildkitDaemon {
         load_input: ImageBuildLoadInput,
         credentials: Option<HashMap<&'a str, DockerCredentials>>,
         build_ref: Option<BuildRef>,
-    ) -> impl futures_core::Stream<Item = Result<crate::moby::buildkit::v1::StatusResponse, GrpcError>>
-           + Send
-           + 'a {
+    ) -> impl futures_core::Stream<Item = Result<super::SolveEvent, GrpcError>> + Send + 'a {
         super::registry_with_progress(
             self,
             move |session_id, services| async move {

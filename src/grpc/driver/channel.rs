@@ -6,9 +6,13 @@ use bollard_buildkit_proto::{
     health::health_server::HealthServer, moby::buildkit::v1::control_client::ControlClient,
 };
 use futures_core::Future;
-use futures_util::TryStreamExt;
+use futures_util::{
+    future::{AbortHandle, Abortable},
+    TryStreamExt,
+};
 use log::{error, trace};
 
+use tokio::io::AsyncRead;
 use tonic::transport::Channel;
 
 use crate::grpc::{
@@ -18,7 +22,7 @@ use crate::grpc::{
 
 use crate::grpc::error::GrpcError;
 
-use super::{DriverInterceptor, SessionBridge, SessionMode};
+use super::{DriverInterceptor, SessionAbort, SessionMode};
 
 const DUPLEX_BUF_SIZE: usize = 8 * 1024;
 
@@ -59,27 +63,17 @@ impl BuildkitChannel {
         let stream = session_client.session(streamreader).await?;
         let stream = stream.into_inner().map_err(std::io::Error::other);
 
-        let asyncreader = IntoAsyncRead::new(stream);
-        let transport = GrpcTransport {
-            read: Box::pin(asyncreader),
-            write: Box::pin(asyncwriter),
-        };
-
-        let (transport, bridge) = match mode {
-            SessionMode::Direct => (transport, None),
+        let (read, session_abort): (Pin<Box<dyn AsyncRead + Send>>, _) = match mode {
+            SessionMode::Direct => (Box::pin(IntoAsyncRead::new(stream)), None),
             SessionMode::Cancellable => {
-                let (provider_io, mut bridge_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
-                let (provider_read, provider_write) = tokio::io::split(provider_io);
-                let mut transport = transport;
-                let bridge = SessionBridge(tokio::spawn(async move {
-                    tokio::io::copy_bidirectional(&mut bridge_io, &mut transport).await
-                }));
-                let provider_transport = GrpcTransport {
-                    read: Box::pin(provider_read),
-                    write: Box::pin(provider_write),
-                };
-                (provider_transport, Some(bridge))
+                let (abort, registration) = AbortHandle::new_pair();
+                let read = IntoAsyncRead::new(Abortable::new(stream, registration));
+                (Box::pin(read), Some(SessionAbort(abort)))
             }
+        };
+        let transport = GrpcTransport {
+            read,
+            write: Box::pin(asyncwriter),
         };
 
         tokio::spawn(async {
@@ -104,7 +98,7 @@ impl BuildkitChannel {
         });
 
         let mut handle = super::GrpcHandle::new(self.channel.clone(), interceptor);
-        handle.session_bridge = bridge;
+        handle.session_abort = session_abort;
         Ok(handle)
     }
 }
