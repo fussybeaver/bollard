@@ -135,6 +135,18 @@ impl Decoder for NewlineLogOutputDecoder {
         if let Some(item) = self.decode(src)? {
             return Ok(Some(item));
         }
+        // A multiplexed stream that ends inside a frame (a partial header, or a
+        // header whose payload is not complete) was cut off: report it instead
+        // of ending as if the command had no more output.
+        if self.framing == StreamFraming::Multiplexed
+            && (!src.is_empty()
+                || matches!(self.state, NewlineLogOutputDecoderState::WaitingPayload(..)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "multiplexed stream ended inside a frame",
+            ));
+        }
         // At EOF, flush whatever is left as a Console message rather than letting
         // FramedRead error with "bytes remaining on stream".  This is the common
         // case for TTY containers whose final output line has no trailing newline.
